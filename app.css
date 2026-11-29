@@ -543,3 +543,8 @@ body.drawer-open #scrim { opacity: 1; pointer-events: auto; }
 .cam-view video-stream > :not(video) { display: none !important; }
 #camTalk.wait { color: var(--amber); }
 #camTalk.wait svg { color: var(--amber); animation: blink 1s ease-in-out infinite; }
+.player-wrap { position: relative; }
+.player-msg { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13.5px; pointer-events: none; text-align: center; padding: 0 20px; }
+.player-msg:empty { display: none; }
+.play-actions.two { grid-template-columns: 1fr 1fr; }
+.rec-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--coral); margin-right: 6px; vertical-align: 0; animation: blink 1.2s ease-in-out infinite; }
