@@ -541,3 +541,5 @@ body.drawer-open #scrim { opacity: 1; pointer-events: auto; }
 .clip-strip .clip .du { display: none; }
 .clip-strip .clip .now { font-size: 0; padding: 0; width: 10px; height: 10px; border-radius: 50%; top: 7px; right: 7px; box-shadow: 0 0 0 3px rgba(5, 7, 18, .5); }
 .cam-view video-stream > :not(video) { display: none !important; }
+#camTalk.wait { color: var(--amber); }
+#camTalk.wait svg { color: var(--amber); animation: blink 1s ease-in-out infinite; }
