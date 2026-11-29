@@ -1,7 +1,7 @@
 /* Home AI v2 — app */
 (() => {
 "use strict";
-const VERSION = "2.4.0";
+const VERSION = "2.4.1";
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -197,7 +197,7 @@ async function poll() {
 function pollSoon() { clearTimeout(pollTimer); pollTimer = setTimeout(poll, 150); }
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) { pollSoon(); resumeChat(); if (st.tab === "home") startLive(); }
-  else stopLive();
+  else { stopLive(); const v = $("#recPlayer"); if (v) v.pause(); }
 });
 
 function pcInfo() {
@@ -1202,7 +1202,7 @@ async function openRecordings(day, playName) {
   if (!live.muted) toggleListen();
   RB.selecting = false; RB.sel.clear(); RB.playing = null; RB.share = null;
   openSheet(`<div class="grab"></div><div id="recBody"><div class="faint small">Loading…</div></div>`, recClick, "tall");
-  st.onSheetClose = () => { RB.playing = null; RB.share = null; };
+  st.onSheetClose = () => { stopPlayer(); RB.playing = null; RB.share = null; };
   try { RB.days = await api("/hub/camera/days"); } catch (e) { $("#recBody").innerHTML = `<div class="card badline">${esc(e.message)}</div>`; return; }
   RB.day = day || (RB.days[0] && RB.days[0].day) || null;
   await loadClips();
@@ -1218,6 +1218,7 @@ function visibleClips() {
 }
 function renderRecs() {
   if (!$("#recBody")) return;
+  stopPlayer();
   const list = visibleClips(), bytes = list.reduce((a, k) => a + k.size, 0);
   let h = `<h3>Recordings<button class="ibtn" data-close aria-label="Close">${icon("x")}</button></h3>`;
   if (!RB.days.length) { $("#recBody").innerHTML = h + `<div class="card faint small">No clips yet. The first one appears within 10 minutes of recording starting.</div>`; return; }
@@ -1230,7 +1231,13 @@ function renderRecs() {
     <span class="grow"></span><button class="btn sm danger" data-delsel ${RB.sel.size ? "" : "disabled"}>${icon("trash")}Delete ${RB.sel.size || ""}</button></div>`;
   $("#recBody").innerHTML = h;
 }
+// stop a clip completely (closing the sheet only hides it, which would leave the sound playing)
+function stopPlayer() {
+  const v = $("#recPlayer"); if (!v) return;
+  try { v.pause(); v.removeAttribute("src"); v.load(); } catch {}
+}
 function playClip(k) {
+  stopPlayer();
   RB.playing = k; RB.share = null;
   const list = RB.clips, i = list.findIndex(x => x.name === k.name);
   const prev = list[i - 1], next = list[i + 1];
