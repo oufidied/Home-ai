@@ -1,7 +1,7 @@
 /* Home AI v2 — app */
 (() => {
 "use strict";
-const VERSION = "2.2.0";
+const VERSION = "2.3.0";
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -34,6 +34,14 @@ const P = {
   search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  speaker: '<path d="M11 5L6 9H3v6h3l5 4Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/>',
+  mute: '<path d="M11 5L6 9H3v6h3l5 4Z"/><path d="M22 9l-6 6M16 9l6 6"/>',
+  expand: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
+  film: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/>',
+  save: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/>',
+  left: '<path d="M15 18l-6-6 6-6"/>',
+  right: '<path d="M9 18l6-6-6-6"/>',
+  select: '<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 12.5l3 3 5-6"/>',
 };
 const icon = (n, extra = "") => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ${extra}>${P[n] || ""}</svg>`;
 function paintIcons(root = document) { $$("[data-ic]", root).forEach(el => { el.innerHTML = icon(el.dataset.ic); el.removeAttribute("data-ic"); }); }
@@ -165,7 +173,7 @@ function setTab(t) {
   $$(".view").forEach(v => v.classList.toggle("on", v.id === "view-" + t));
   $$(".tab").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
   if (t === "pc") { renderPC(); loadSchedules(); }
-  if (t === "home") loadHome();
+  if (t === "home") loadHome(); else stopLive();
   if (t === "send") loadDrops();
   if (t === "settings") renderSettings();
   pollSoon();
@@ -188,7 +196,8 @@ async function poll() {
 }
 function pollSoon() { clearTimeout(pollTimer); pollTimer = setTimeout(poll, 150); }
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) { pollSoon(); resumeChat(); }
+  if (!document.hidden) { pollSoon(); resumeChat(); if (st.tab === "home") startLive(); }
+  else stopLive();
 });
 
 function pcInfo() {
@@ -674,11 +683,13 @@ $("#presetPill").onclick = () => {
 
 /* ------------------------------------------------------------------ sheets */
 let sheetHandler = null;
-function openSheet(html, onClick) {
+function openSheet(html, onClick, cls = "") {
+  st.pcSheet = null; if (st.onSheetClose) { const f = st.onSheetClose; st.onSheetClose = null; f(); }
+  $("#sheetCard").className = "sheet-card " + cls;
   $("#sheetCard").innerHTML = html; sheetHandler = onClick;
   $("#sheet").classList.add("open");
 }
-function closeSheet() { $("#sheet").classList.remove("open"); sheetHandler = null; }
+function closeSheet() { $("#sheet").classList.remove("open"); sheetHandler = null; st.pcSheet = null; if (st.onSheetClose) { const f = st.onSheetClose; st.onSheetClose = null; f(); } }
 $("#sheet").addEventListener("click", e => {
   if (e.target.id === "sheet" || e.target.closest("[data-close]")) { closeSheet(); return; }
   if (sheetHandler) sheetHandler(e);
@@ -764,7 +775,7 @@ function renderPC() {
     pw.innerHTML = `<button class="btn primary" data-power="wake">${icon("power")}Wake PC</button>`;
   } else pw.innerHTML = "";
   $("#pcBadge").classList.toggle("hidden", !(st.online && i.cls === "waking"));
-  if (!st.online) { ["#shortcuts", "#stats", "#modelsCard", "#piStats", "#resultsCard"].forEach(x => $(x).innerHTML = `<div class="card faint small">Waiting for the Pi…</div>`); $("#gameCard").innerHTML = ""; return; }
+  if (!st.online) { ["#stats", "#modelsCard"].forEach(x => $(x).innerHTML = `<div class="card faint small">Waiting for the Pi…</div>`); $("#gameCard").innerHTML = ""; $("#shortcutsNote").textContent = $("#appsNote").textContent = "Pi offline"; return; }
 
   // game mode
   const gm = s.game_mode;
@@ -773,20 +784,11 @@ function renderPC() {
     <label class="switch"><input type="checkbox" id="gameToggle" ${gm ? "checked" : ""} aria-label="Game mode"><span></span></label>`;
   $("#gameToggle").onchange = async e => { try { await api("/hub/game", { method: "POST", body: { on: e.target.checked } }); toast(e.target.checked ? "Game mode on. Have fun 🎮" : "Game mode off"); } catch (er) { toast(er.message); } pollSoon(); };
 
-  // shortcuts
-  const acts = s.pc.actions || [];
-  $("#shortcutsNote").textContent = s.pc.actions_error ? "" : acts.length ? "Wakes the PC first if needed" : "";
-  if (s.pc.actions_error) $("#shortcuts").innerHTML = `<div class="card badline">${esc(s.pc.actions_error)}</div>`;
-  else if (!acts.length) $("#shortcuts").innerHTML = `<div class="card faint small">${s.pc.agent ? "No shortcuts yet. Add them in C:\\HomeAI\\actions.json on your PC." : "Shortcuts show up here once the PC helper has connected (wake the PC once)."}</div>`;
-  else $("#shortcuts").innerHTML = `<div class="shortcuts">${acts.map(a => `<button class="shortcut ${st.busyAction === a.id ? "busy" : ""}" data-action="${esc(a.id)}"><span class="ic">${esc(a.icon || "▶️")}</span><b>${esc(a.name)}</b><small>${esc(a.description || "")}</small></button>`).join("")}</div>`;
-
-  // open apps
-  const apps = s.pc.apps || [];
-  $("#appsNote").textContent = apps.length ? apps.length + " open" : "";
-  $("#appsCard").innerHTML = !s.pc.agent ? `<div class="faint small">${i.cls === "awake" ? "Waiting for the PC helper…" : "Shows what's open while the PC is awake."}</div>`
-    : !apps.length ? `<div class="faint small">No apps open.</div>`
-    : apps.map(a => `<div class="mrow"><span class="appic">${appIcon(a)}</span><div class="mn"><b>${esc(a.name)}</b><small class="title">${esc(a.title)}</small></div>
-        <button class="btn sm" data-app-close="${esc(a.pid)}">Close</button></div>`).join("");
+  // shortcuts + open apps: two buttons, each opens its own menu
+  const acts = s.pc.actions || [], apps = s.pc.apps || [];
+  $("#shortcutsNote").textContent = s.pc.actions_error ? "Error in actions.json" : acts.length ? acts.length + " ready" : "None yet";
+  $("#appsNote").textContent = !s.pc.agent ? (i.cls === "awake" ? "Waiting for the helper…" : "PC asleep") : apps.length + " open";
+  if (st.pcSheet && $("#sheet").classList.contains("open")) $("#pcSheetBody").innerHTML = st.pcSheet === "shortcuts" ? shortcutsBody() : appsBody();
 
   // stats
   const mt = s.pc.metrics;
@@ -820,17 +822,66 @@ function renderPC() {
     <button class="btn sm ${m.loaded ? "" : "primary"}" data-model-op="${m.loaded ? "unload" : "load"}" data-id="${esc(m.id)}" ${busy ? "disabled" : ""}>${busy && busy.id === m.id ? (busy.op === "load" ? "Loading…" : "Unloading…") : m.loaded ? "Unload" : "Load"}</button></div>`).join("") +
     `<p class="hint">Loading a model unloads the others first, so your VRAM doesn't run out.</p>`;
 
-  // pi
-  const ps = s.pi.stats || {};
-  $("#piStats").innerHTML = `<div class="stats">
-    <div class="stat"><div class="k"><span>Pi temp</span></div><div class="v">${ps.temp != null ? Math.round(ps.temp) : "—"}<small>°C</small></div></div>
-    <div class="stat"><div class="k"><span>Pi RAM</span></div><div class="v">${ps.ram_total ? Math.round(ps.ram_used / ps.ram_total * 100) : "—"}<small>%</small></div><div class="sub">${fmtBytes(ps.ram_used)} of ${fmtBytes(ps.ram_total)}</div></div>
-    <div class="stat wide"><div class="k"><span>Up for ${ps.uptime ? fmtDur(ps.uptime) : "—"}</span><span>${ps.disk_total ? fmtBytes(ps.disk_total - ps.disk_used) + " free" : ""}</span></div>
-      <div class="sub">Models: ${(s.pi.models || []).map(short).join(", ") || "none"}. Voice: ${s.pi.voice ? "installed" : "not installed"}. Notifications: ${s.pi.push ? "ready" : "off"}.</div></div></div>`;
+  if (st.tab === "home") renderPiCard();
+}
 
-  // results
+/* shortcuts / open apps menus (sheets that refresh live while open) */
+function shortcutsBody() {
+  const s = st.status; if (!s) return `<div class="faint small">Waiting for the Pi…</div>`;
+  const acts = s.pc.actions || [];
+  let h = "";
+  if (s.pc.actions_error) h += `<div class="card badline">${esc(s.pc.actions_error)}</div>`;
+  else if (!acts.length) h += `<div class="card faint small">${s.pc.agent ? "No shortcuts yet. Add them in C:\\HomeAI\\actions.json on your PC." : "Shortcuts show up here once the PC helper has connected (wake the PC once)."}</div>`;
+  else h += `<div class="shortcuts compact">${acts.map(a => `<button class="shortcut ${st.busyAction === a.id ? "busy" : ""}" data-action="${esc(a.id)}"><span class="ic">${esc(a.icon || "▶️")}</span><b>${esc(a.name)}</b></button>`).join("")}</div>`;
   const res = s.results || [];
-  $("#resultsCard").innerHTML = res.length ? res.map(r => `<div class="r"><span class="${r.ok ? "ok" : "bad"}">${r.ok ? "✓" : "✕"}</span><span>${esc(r.name)}${r.message ? ` <span class="faint">${esc(r.message)}</span>` : ""}</span><span class="tm">${ago(r.at)}</span></div>`).join("") : `<div class="faint small">Nothing yet.</div>`;
+  h += `<div class="opt-group">Recent activity</div><div class="card results">${res.length ? res.slice(0, 6).map(r => `<div class="r"><span class="${r.ok ? "ok" : "bad"}">${r.ok ? "✓" : "✕"}</span><span>${esc(r.name)}${r.message ? ` <span class="faint">${esc(r.message)}</span>` : ""}</span><span class="tm">${ago(r.at)}</span></div>`).join("") : `<div class="faint small">Nothing yet.</div>`}</div>`;
+  return h;
+}
+function appsBody() {
+  const s = st.status; if (!s) return `<div class="faint small">Waiting for the Pi…</div>`;
+  const apps = s.pc.apps || [], i = pcInfo();
+  if (!s.pc.agent) return `<div class="card faint small">${i.cls === "awake" ? "Waiting for the PC helper…" : "Shows what's open while the PC is awake."}</div>`;
+  if (!apps.length) return `<div class="card faint small">No apps open.</div>`;
+  return `<div class="card models">${apps.map(a => `<div class="mrow"><span class="appic">${appIcon(a)}</span><div class="mn"><b>${esc(a.name)}</b><small class="title">${esc(a.title)}</small></div>
+        <button class="btn sm" data-app-close="${esc(a.pid)}">Close</button></div>`).join("")}</div>`;
+}
+function openPcSheet(kind) {
+  const title = kind === "shortcuts" ? "⚡ Shortcuts" : "🪟 Open apps";
+  const note = kind === "shortcuts" ? "Wakes the PC first if needed" : "Live while the PC is awake";
+  openSheet(`<div class="grab"></div><h3>${title}<button class="ibtn" data-close aria-label="Close">${icon("x")}</button></h3><p class="hint" style="margin:-8px 0 12px">${note}</p><div id="pcSheetBody">${kind === "shortcuts" ? shortcutsBody() : appsBody()}</div>`, pcSheetClick);
+  st.pcSheet = kind;
+}
+$("#openShortcuts").onclick = () => openPcSheet("shortcuts");
+$("#openApps").onclick = () => openPcSheet("apps");
+async function pcSheetClick(e) {
+  const sc = e.target.closest("[data-action]");
+  if (sc) {
+    st.busyAction = sc.dataset.action; $("#pcSheetBody").innerHTML = shortcutsBody();
+    try {
+      const r = await api("/hub/pc/action", { method: "POST", body: { id: sc.dataset.action } });
+      toast(r.waking ? "Waking your PC, then running it…" : "Sent to your PC");
+    } catch (er) { toast(er.message); }
+    setTimeout(() => { st.busyAction = null; if (st.pcSheet === "shortcuts") $("#pcSheetBody").innerHTML = shortcutsBody(); }, 3000);
+    pollSoon(); return;
+  }
+  const ac = e.target.closest("[data-app-close]");
+  if (ac) {
+    const app = ((st.status && st.status.pc.apps) || []).find(a => String(a.pid) === ac.dataset.appClose);
+    if (!app) return;
+    st.pcSheet = null;
+    openSheet(`<div class="grab"></div><h3>Close ${esc(app.name)}?</h3><p class="muted small" style="margin:-6px 0 12px">${esc(app.title)}</p>` +
+      opt("close", "👋", "Close", "Like clicking the X. If there's unsaved work, it may wait for you on the PC.") +
+      opt("force", "⛔", "Force close", "Closes it immediately. Unsaved work is lost.", false, "danger") +
+      `<button class="btn" data-back style="width:100%;margin-top:10px">Back</button>`,
+      async ev => {
+        if (ev.target.closest("[data-back]")) return openPcSheet("apps");
+        const b = ev.target.closest("[data-opt]"); if (!b) return;
+        try { await api("/hub/pc/app/close", { method: "POST", body: { pid: app.pid, force: b.dataset.opt === "force" } }); toast(b.dataset.opt === "force" ? "Force-closing " + app.name : "Closing " + app.name); }
+        catch (er) { toast(er.message); }
+        openPcSheet("apps");
+        setTimeout(pollSoon, 6000);
+      });
+  }
 }
 const APP_ICONS = { robloxstudiobeta: "🧱", robloxplayerbeta: "🎮", claude: "✳️", chrome: "🌐", msedge: "🌐", firefox: "🦊", opera: "🌐", brave: "🦁",
   code: "🧑‍💻", explorer: "📁", spotify: "🎵", discord: "💬", steam: "🎮", "lm studio": "🧠", windowsterminal: "⌨️", powershell: "⌨️", cmd: "⌨️",
@@ -850,32 +901,6 @@ function spark(vals, lo, hi, hot) {
 $("#pcPage").addEventListener("click", async e => {
   const pw = e.target.closest("[data-power]");
   if (pw) return power(pw.dataset.power);
-  const sc = e.target.closest("[data-action]");
-  if (sc) {
-    st.busyAction = sc.dataset.action; renderPC();
-    try {
-      const r = await api("/hub/pc/action", { method: "POST", body: { id: sc.dataset.action } });
-      toast(r.waking ? "Waking your PC, then running it…" : "Sent to your PC");
-    } catch (er) { toast(er.message); }
-    setTimeout(() => { st.busyAction = null; renderPC(); }, 3000);
-    pollSoon(); return;
-  }
-  const ac = e.target.closest("[data-app-close]");
-  if (ac) {
-    const app = ((st.status && st.status.pc.apps) || []).find(a => String(a.pid) === ac.dataset.appClose);
-    if (!app) return;
-    openSheet(`<div class="grab"></div><h3>Close ${esc(app.name)}?</h3><p class="muted small" style="margin:-6px 0 12px">${esc(app.title)}</p>` +
-      opt("close", "👋", "Close", "Like clicking the X. If there's unsaved work, it may wait for you on the PC.") +
-      opt("force", "⛔", "Force close", "Closes it immediately. Unsaved work is lost.", false, "danger") +
-      `<button class="btn" data-close style="width:100%;margin-top:10px">Cancel</button>`,
-      async ev => {
-        const b = ev.target.closest("[data-opt]"); if (!b) return; closeSheet();
-        try { await api("/hub/pc/app/close", { method: "POST", body: { pid: app.pid, force: b.dataset.opt === "force" } }); toast(b.dataset.opt === "force" ? "Force-closing " + app.name : "Closing " + app.name); }
-        catch (er) { toast(er.message); }
-        setTimeout(pollSoon, 6000);
-      });
-    return;
-  }
   const mo = e.target.closest("[data-model-op]");
   if (mo) {
     try { await api("/hub/models", { method: "POST", body: { op: mo.dataset.modelOp, id: mo.dataset.id } }); toast(mo.dataset.modelOp === "load" ? "Loading… big models take up to a minute" : "Unloading…"); }
@@ -978,17 +1003,243 @@ $("#addSchedule").onclick = () => {
 
 /* ------------------------------------------------------------------ Home tab */
 async function loadHome() {
-  try { st.home = await api("/hub/home"); } catch { st.home = null; }
-  renderHome();
+  ensureHomeSkeleton();
+  const [hm, cam] = await Promise.all([api("/hub/home").catch(() => null), api("/hub/camera").catch(e => ({ error: e.message }))]);
+  st.home = hm; st.cam = cam;
+  renderCam(); renderHome();
+  if (st.tab === "home" && !document.hidden) startLive();
 }
 $("#homeRefresh").onclick = loadHome;
+function ensureHomeSkeleton() {
+  if ($("#camSection")) return;
+  $("#homePage").innerHTML = `<div id="camSection"></div><div id="homeRest"></div>`;
+}
+
+/* ---- camera card (built once, so the live video isn't torn down on refresh) */
+const live = { el: null, muted: true, talk: false, starting: false };
+const camUrl = (kind, name) => base() + "/hub/camera/" + kind + "/" + name;
+function camOnline() { return st.cam && !st.cam.error && st.cam.configured; }
+function renderCam() {
+  const c = st.cam;
+  if (!$("#camCard")) {
+    $("#camSection").innerHTML = `<div class="section" style="margin-top:12px">
+      <div class="cam" id="camCard">
+        <div class="cam-view" id="camView"><div class="cam-msg" id="camMsg">Connecting to the camera…</div>
+          <div class="cam-badges"><span class="b-live" id="camLiveBadge">● LIVE</span><span class="b-rec hidden" id="camRecBadge">REC</span></div>
+          <div class="cam-name">Room · C200</div></div>
+        <div class="cam-ctrls">
+          <button class="cctl" id="camListen" aria-label="Listen">${icon("mute")}<span>Listen</span></button>
+          <button class="cctl" id="camTalk" aria-label="Talk">${icon("mic")}<span>Talk</span></button>
+          <button class="cctl" id="camFull" aria-label="Full screen">${icon("expand")}<span>Full screen</span></button>
+          <button class="cctl" id="camRecs" aria-label="Recordings">${icon("film")}<span>Clips</span></button>
+        </div>
+      </div></div>
+      <div class="section"><h2>Recordings <button id="openRecs">See all</button></h2><div id="recSummary"></div></div>`;
+    $("#camListen").onclick = toggleListen;
+    $("#camTalk").onclick = toggleTalk;
+    $("#camFull").onclick = camFullscreen;
+    $("#camRecs").onclick = $("#openRecs").onclick = () => openRecordings();
+  }
+  if (!c || c.error) { $("#camMsg").textContent = c && c.error ? "Can't reach the camera: " + c.error : "Can't reach the Pi."; $("#recSummary").innerHTML = ""; return; }
+  if (!c.configured) { $("#camMsg").textContent = "No camera set up on the Pi yet."; return; }
+  $("#camRecBadge").classList.toggle("hidden", !c.recording);
+  const used = c.disk ? c.disk.total - c.disk.free : 0, pct = c.disk && c.disk.total ? used / c.disk.total * 100 : 0;
+  const recent = c.recent || [];
+  $("#recSummary").innerHTML = `<div class="card">
+      <div class="spread small"><span>${c.recording ? '<span class="dot awake"></span> Recording 24/7' : '<span class="dot off"></span> <span class="badline">Not recording</span>'}</span><span class="faint">${c.clips_count} clips · ${fmtBytes(c.clips_bytes)}</span></div>
+      <div class="bar ${pct > 90 ? "hot" : ""}"><i style="width:${pct}%"></i></div>
+      <div class="hint" style="margin-top:6px">Hard drive: ${fmtBytes(c.disk ? c.disk.free : 0)} free of ${fmtBytes(c.disk ? c.disk.total : 0)}. Clips older than ${c.retention_days} days delete themselves.</div>
+      ${recent.length ? `<div class="clip-strip">${recent.map(k => clipTile(k)).join("")}</div>` : ""}
+    </div>`;
+}
+$("#homePage").addEventListener("click", e => {
+  const t = e.target.closest("[data-clip]");
+  if (t && !t.closest(".sheet")) { const k = ((st.cam && st.cam.recent) || []).find(x => x.name === t.dataset.clip); if (k) openRecordings(k.day, k.name); }
+});
+
+async function startLive() {
+  if (live.el || live.starting || !camOnline()) return;
+  live.starting = true;
+  try {
+    if (!customElements.get("video-stream")) await import(base() + "/hub/camera/video-stream.js");
+    const el = document.createElement("video-stream");
+    el.mode = live.talk ? "webrtc" : "webrtc,mse,hls,mjpeg";
+    el.media = live.talk ? "video,audio,microphone" : "video,audio";
+    el.background = false;
+    el.visibilityCheck = false;
+    $("#camView").prepend(el);
+    el.src = base() + "/hub/camera/ws?src=" + encodeURIComponent(st.cam.stream || "room");
+    live.el = el;
+    const fix = () => { const v = el.video || el.querySelector("video"); if (v) { v.controls = false; v.muted = live.muted; v.playsInline = true; v.addEventListener("playing", () => { $("#camMsg").textContent = ""; $("#camCard").classList.add("playing"); }); } else setTimeout(fix, 100); };
+    fix();
+    $("#camMsg").textContent = "Starting live view…";
+  } catch (e) { $("#camMsg").textContent = "Live view failed to load: " + e.message; }
+  live.starting = false;
+}
+function stopLive() {
+  if (!live.el) return;
+  try { live.el.ondisconnect && live.el.ondisconnect(); } catch {}
+  live.el.remove(); live.el = null;
+  const card = $("#camCard"); if (card) card.classList.remove("playing");
+  if ($("#camMsg")) $("#camMsg").textContent = "Paused";
+}
+function camVideo() { return live.el && (live.el.video || live.el.querySelector("video")); }
+function toggleListen() {
+  live.muted = !live.muted;
+  const v = camVideo(); if (v) { v.muted = live.muted; if (!live.muted) v.play().catch(() => {}); }
+  $("#camListen").innerHTML = icon(live.muted ? "mute" : "speaker") + `<span>${live.muted ? "Listen" : "Listening"}</span>`;
+  $("#camListen").classList.toggle("on", !live.muted);
+}
+function toggleTalk() {
+  live.talk = !live.talk;
+  if (live.talk && live.muted) toggleListen();
+  $("#camTalk").classList.toggle("on", live.talk);
+  $("#camTalk").innerHTML = icon("mic") + `<span>${live.talk ? "Talking… tap to stop" : "Talk"}</span>`;
+  stopLive(); startLive();
+  toast(live.talk ? "Your mic is on. The room can hear you." : "Mic off");
+}
+function camFullscreen() {
+  const v = camVideo(), box = $("#camView");
+  if (v && v.webkitEnterFullscreen) { v.controls = true; v.webkitEnterFullscreen(); v.addEventListener("webkitendfullscreen", () => v.controls = false, { once: true }); return; }
+  (box.requestFullscreen || box.webkitRequestFullscreen || (() => {})).call(box);
+}
+
+/* ---- recordings browser */
+const RANGES = [["all", "All day", 0, 24], ["night", "Night", 0, 6], ["morning", "Morning", 6, 12], ["afternoon", "Afternoon", 12, 18], ["evening", "Evening", 18, 24]];
+const RB = { days: [], day: null, clips: [], range: "all", selecting: false, sel: new Set(), playing: null, share: null };
+const dayLabel = d => {
+  const t = new Date(d + "T12:00:00"), today = new Date(); today.setHours(12, 0, 0, 0);
+  const diff = Math.round((today - t) / 86400000);
+  return diff === 0 ? "Today" : diff === 1 ? "Yesterday" : t.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
+};
+function clipTile(k, sel) {
+  return `<button class="clip ${k.recording ? "live" : ""} ${sel ? "sel" : ""}" data-clip="${esc(k.name)}">
+    <span class="th"><img loading="lazy" src="${esc(camUrl("thumb", k.name))}" alt="" onerror="this.style.visibility='hidden'">
+      <span class="tm">${esc(k.time)}</span>${k.recording ? '<span class="now">● Recording</span>' : `<span class="du">${mmss(k.duration)}</span>`}
+      ${RB.selecting ? `<span class="ck">${sel ? icon("check") : ""}</span>` : ""}</span>
+    <span class="cl">${esc(k.time)}–${esc(k.end)}<small>${fmtBytes(k.size)}</small></span></button>`;
+}
+async function openRecordings(day, playName) {
+  RB.selecting = false; RB.sel.clear(); RB.playing = null; RB.share = null;
+  openSheet(`<div class="grab"></div><div id="recBody"><div class="faint small">Loading…</div></div>`, recClick, "tall");
+  st.onSheetClose = () => { RB.playing = null; RB.share = null; };
+  try { RB.days = await api("/hub/camera/days"); } catch (e) { $("#recBody").innerHTML = `<div class="card badline">${esc(e.message)}</div>`; return; }
+  RB.day = day || (RB.days[0] && RB.days[0].day) || null;
+  await loadClips();
+  if (playName) { const k = RB.clips.find(x => x.name === playName); if (k) return playClip(k); }
+  renderRecs();
+}
+async function loadClips() {
+  RB.clips = RB.day ? await api("/hub/camera/clips?day=" + RB.day).catch(() => []) : [];
+}
+function visibleClips() {
+  const r = RANGES.find(x => x[0] === RB.range);
+  return RB.clips.filter(k => { const h = +k.time.slice(0, 2); return h >= r[2] && h < r[3]; });
+}
+function renderRecs() {
+  if (!$("#recBody")) return;
+  const list = visibleClips(), bytes = list.reduce((a, k) => a + k.size, 0);
+  let h = `<h3>Recordings<button class="ibtn" data-close aria-label="Close">${icon("x")}</button></h3>`;
+  if (!RB.days.length) { $("#recBody").innerHTML = h + `<div class="card faint small">No clips yet. The first one appears within 10 minutes of recording starting.</div>`; return; }
+  h += `<div class="day-row">${RB.days.map(d => `<button class="chip ${d.day === RB.day ? "on" : ""}" data-day="${d.day}">${esc(dayLabel(d.day))}<small>${d.count}</small></button>`).join("")}</div>
+    <div class="seg range">${RANGES.map(r => `<button class="${r[0] === RB.range ? "on" : ""}" data-range="${r[0]}">${r[1]}</button>`).join("")}</div>
+    <div class="spread rec-tools"><span class="faint small">${list.length} clips · ${fmtBytes(bytes)}</span>
+      <button class="btn sm ${RB.selecting ? "primary" : ""}" data-select>${RB.selecting ? "Done" : icon("select") + "Select"}</button></div>`;
+  h += list.length ? `<div class="clip-grid">${[...list].reverse().map(k => clipTile(k, RB.sel.has(k.name))).join("")}</div>` : `<div class="card faint small">No clips in this time range.</div>`;
+  if (RB.selecting) h += `<div class="sel-bar"><button class="btn sm" data-selall>${RB.sel.size === list.filter(k => !k.recording).length && RB.sel.size ? "Select none" : "Select all"}</button>
+    <span class="grow"></span><button class="btn sm danger" data-delsel ${RB.sel.size ? "" : "disabled"}>${icon("trash")}Delete ${RB.sel.size || ""}</button></div>`;
+  $("#recBody").innerHTML = h;
+}
+function playClip(k) {
+  RB.playing = k; RB.share = null;
+  const list = RB.clips, i = list.findIndex(x => x.name === k.name);
+  const prev = list[i - 1], next = list[i + 1];
+  $("#recBody").innerHTML = `<h3><button class="ibtn" data-back aria-label="Back">${icon("left")}</button><span class="grow">${esc(dayLabel(k.day))} · ${esc(k.time)}–${esc(k.end)}</span><button class="ibtn" data-close aria-label="Close">${icon("x")}</button></h3>
+    <video class="player" id="recPlayer" src="${esc(camUrl("clip", k.name))}" controls playsinline autoplay muted preload="metadata"></video>
+    <div class="spread small faint" style="margin:8px 2px 12px"><span>${fmtBytes(k.size)}${k.recording ? " · still recording" : ""}</span><span>${k.name}</span></div>
+    <div class="play-actions">
+      <button class="btn sm" data-nav="${prev ? prev.name : ""}" ${prev ? "" : "disabled"}>${icon("left")}Earlier</button>
+      <button class="btn sm primary" data-save>${icon("save")}<span>Save to Photos</span></button>
+      <button class="btn sm" data-nav="${next ? next.name : ""}" ${next ? "" : "disabled"}>Later${icon("right")}</button>
+    </div>
+    <button class="btn danger" data-del style="width:100%;margin-top:12px" ${k.recording ? "disabled" : ""}>${icon("trash")}${k.recording ? "Recording now — can't delete yet" : "Delete this clip"}</button>`;
+}
+async function saveClip(btn) {
+  const k = RB.playing; if (!k) return;
+  const url = camUrl("clip", k.name);
+  const label = btn.querySelector("span");
+  const canFiles = navigator.canShare && navigator.canShare({ files: [new File([""], "x.mp4", { type: "video/mp4" })] });
+  if (!canFiles) { const a = document.createElement("a"); a.href = url + "?download=1"; a.download = k.name; document.body.appendChild(a); a.click(); a.remove(); toast("Downloading " + k.name); return; }
+  if (RB.share && RB.share.name === k.name) {
+    try { await navigator.share({ files: [RB.share] }); } catch (e) { if (e.name !== "AbortError") toast(e.message); }
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const r = await fetch(url, { cache: "no-store" });
+    const total = +r.headers.get("Content-Length") || k.size, rd = r.body.getReader(), parts = [];
+    let got = 0;
+    for (;;) { const { done, value } = await rd.read(); if (done) break; parts.push(value); got += value.length; label.textContent = "Preparing… " + Math.min(99, Math.round(got / total * 100)) + "%"; }
+    RB.share = new File(parts, k.name, { type: "video/mp4" });
+    label.textContent = "Tap again to save"; btn.classList.add("ready");
+  } catch (e) { toast("Couldn't load the clip: " + e.message); label.textContent = "Save to Photos"; }
+  btn.disabled = false;
+}
+async function deleteClips(names) {
+  try { await api("/hub/camera/delete", { method: "POST", body: { names } }); toast(names.length === 1 ? "Clip deleted" : names.length + " clips deleted"); }
+  catch (e) { toast(e.message); }
+  RB.days = await api("/hub/camera/days").catch(() => RB.days);
+  await loadClips();
+  api("/hub/camera").then(c => { st.cam = c; renderCam(); }).catch(() => {});
+}
+async function recClick(e) {
+  const t = e.target;
+  const d = t.closest("[data-day]"); if (d) { RB.day = d.dataset.day; RB.sel.clear(); await loadClips(); return renderRecs(); }
+  const r = t.closest("[data-range]"); if (r) { RB.range = r.dataset.range; return renderRecs(); }
+  if (t.closest("[data-select]")) { RB.selecting = !RB.selecting; RB.sel.clear(); return renderRecs(); }
+  if (t.closest("[data-selall]")) { const all = visibleClips().filter(k => !k.recording); if (RB.sel.size === all.length) RB.sel.clear(); else all.forEach(k => RB.sel.add(k.name)); return renderRecs(); }
+  if (t.closest("[data-delsel]")) {
+    const names = [...RB.sel]; if (!names.length) return;
+    if (!confirm(`Delete ${names.length} clip${names.length > 1 ? "s" : ""}? This can't be undone.`)) return;
+    await deleteClips(names); RB.sel.clear(); RB.selecting = false; return renderRecs();
+  }
+  const c = t.closest("[data-clip]");
+  if (c) {
+    const k = RB.clips.find(x => x.name === c.dataset.clip); if (!k) return;
+    if (RB.selecting) { if (k.recording) { toast("That one's still recording"); return; } RB.sel.has(k.name) ? RB.sel.delete(k.name) : RB.sel.add(k.name); return renderRecs(); }
+    return playClip(k);
+  }
+  if (t.closest("[data-back]")) { RB.playing = null; return renderRecs(); }
+  const n = t.closest("[data-nav]"); if (n && n.dataset.nav) { const k = RB.clips.find(x => x.name === n.dataset.nav); if (k) return playClip(k); }
+  const sv = t.closest("[data-save]"); if (sv) return saveClip(sv);
+  if (t.closest("[data-del]")) {
+    const k = RB.playing; if (!k || !confirm("Delete this clip? This can't be undone.")) return;
+    const i = RB.clips.findIndex(x => x.name === k.name);
+    await deleteClips([k.name]);
+    const nx = RB.clips[i] || RB.clips[i - 1];
+    return nx ? playClip(nx) : renderRecs();
+  }
+}
+
+/* ---- rest of the Home tab: Pi, devices, planned */
+function renderPiCard() {
+  const box = $("#piCard"); if (!box) return;
+  const s = st.status;
+  if (!s || !st.online) { box.innerHTML = `<div class="card faint small">Waiting for the Pi…</div>`; return; }
+  const ps = s.pi.stats || {};
+  box.innerHTML = `<div class="stats">
+    <div class="stat"><div class="k"><span>Pi temp</span></div><div class="v">${ps.temp != null ? Math.round(ps.temp) : "—"}<small>°C</small></div></div>
+    <div class="stat"><div class="k"><span>Pi RAM</span></div><div class="v">${ps.ram_total ? Math.round(ps.ram_used / ps.ram_total * 100) : "—"}<small>%</small></div><div class="sub">${fmtBytes(ps.ram_used)} of ${fmtBytes(ps.ram_total)}</div></div>
+    <div class="stat wide"><div class="k"><span>Up for ${ps.uptime ? fmtDur(ps.uptime) : "—"}</span><span>${ps.disk_total ? fmtBytes(ps.disk_total - ps.disk_used) + " free on SD" : ""}</span></div>
+      <div class="sub">Models: ${(s.pi.models || []).map(short).join(", ") || "none"}. Voice: ${s.pi.voice ? "installed" : "not installed"}. Notifications: ${s.pi.push ? "ready" : "off"}.</div></div></div>`;
+}
 function renderHome() {
   const hm = st.home, devs = (hm && hm.devices) || [];
-  let h = "";
-  if (!devs.length) h += `<div class="section" style="margin-top:12px"><div class="wip-banner"><div class="ic">🛠️</div><div><b>Work in progress</b>
-    <p>Your Pi is already listening for ESP32 devices. As soon as your weather station or a sensor reports in, it shows up here live. Nothing is connected yet.</p></div></div></div>`;
+  let h = `<div class="section"><h2>Motion alerts <span class="tag wip">Next</span></h2><div class="card toggle-row" style="padding:12px 14px">
+      <div class="tx"><b>🏃 Tell me when there's movement</b><small>Motion detection on the Pi itself, with a snapshot in the notification. Free, no Xiaomi plan needed. Your Desk Orb's sensor can trigger it too.</small></div>
+      <label class="switch"><input type="checkbox" disabled aria-label="Motion alerts"><span></span></label></div></div>`;
   if (devs.length) {
-    h += `<div class="section" style="margin-top:12px"><h2>Devices</h2><div class="devices">` + devs.map(d => {
+    h += `<div class="section"><h2>Devices</h2><div class="devices">` + devs.map(d => {
       const icn = { weather: "🌦️", relay: "💡", sensor: "📟" }[d.kind] || "📟";
       const rd = Object.entries(d.readings || {}).map(([k, v]) => `<div class="reading"><div class="k">${esc(k)}</div><div class="v">${typeof v === "number" ? (Math.round(v * 10) / 10) : esc(v)}<small>${esc((d.units || {})[k] || "")}</small></div></div>`).join("");
       const rl = Object.keys(d.relays || {}).map(r => { const on = r in (d.desired || {}) ? d.desired[r] : d.relays[r]; return `<div class="relay"><span>${esc(r)}</span><label class="switch"><input type="checkbox" data-relay="${esc(r)}" data-dev="${esc(d.id)}" ${on ? "checked" : ""} aria-label="${esc(r)}"><span></span></label></div>`; }).join("");
@@ -1007,12 +1258,13 @@ function renderHome() {
       <div class="readings">${p.slice(2).map(([k, u]) => `<div class="reading"><div class="k">${k}</div><div class="v">--<small>${u}</small></div></div>`).join("")}</div></div>`).join("") +
       `<div class="device planned"><div class="dh"><span class="ic">💡</span><b>Switches</b><span class="tag wip">In progress</span></div><p class="faint small" style="margin:0">Relays on your ESP32s (desk lamp, fan, heater) will get on/off switches here.</p></div></div></div>`;
   }
+  h += `<div class="section"><h2>Raspberry Pi</h2><div id="piCard"></div></div>`;
   if (hm) h += `<div class="section"><h2>Connect a device</h2><div class="card"><dl class="kv">
       <dt>Address</dt><dd>http://${esc(hm.ip || "PI-IP")}:${esc(hm.port)}/home/report</dd>
       <dt>Device key</dt><dd>${esc(hm.device_key || "(none)")}</dd></dl>
       <p class="hint">Your ESP32 sends a small JSON report every 30 seconds (readings and relay states) and gets back what the relays should be. There's a ready-to-flash example in the files: <a href="/pi/esp32/home_device.ino" target="_blank" rel="noopener">home_device.ino</a>.</p></div></div>`;
-  else h += `<div class="section"><div class="card faint small">Can't reach the Pi.</div></div>`;
-  $("#homePage").innerHTML = h;
+  $("#homeRest").innerHTML = h;
+  renderPiCard();
 }
 $("#homePage").addEventListener("change", async e => {
   const r = e.target.closest("[data-relay]"); if (!r) return;
