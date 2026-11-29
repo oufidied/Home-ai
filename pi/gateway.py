@@ -29,16 +29,16 @@ import subprocess
 import time
 import uuid
 from datetime import datetime, timedelta
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
 try:
     from zoneinfo import ZoneInfo
 except ImportError:  # pragma: no cover
     ZoneInfo = None
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 DROPS = os.path.join(DATA, "drops")
@@ -60,6 +60,11 @@ DEFAULTS = {
     "whisper_dir": "~/whisper.cpp",
     "whisper_model": "base",
     "pi_shutdown_command": "sudo -n /usr/sbin/shutdown -h now",
+    "camera_dir": "/mnt/storage/camera/recordings",
+    "camera_stream": "room",
+    "camera_retention_days": 14,
+    "go2rtc_url": "http://127.0.0.1:1984",
+    "go2rtc_config": "~/go2rtc/go2rtc.yaml",
 }
 CFG_PATH = os.path.join(HERE, "config.json")
 CFG = dict(DEFAULTS)
@@ -1710,6 +1715,254 @@ async def gw_agent_compat(request):
     return J({"keep_awake": keep and not sleep_now, "sleep_now": sleep_now})
 
 
+# ================================================================== camera (go2rtc live view + recordings on the HDD)
+CAM_RE = re.compile(r"^([A-Za-z0-9-]+)_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})\.mp4$")
+CAM_CACHE = {"t": 0, "clips": []}
+THUMB_SEM = asyncio.Semaphore(2)
+
+
+def cam_dir():
+    return os.path.expanduser(CFG["camera_dir"])
+
+
+def thumb_dir():
+    d = os.path.join(os.path.dirname(cam_dir().rstrip("/")), "thumbs")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def go2rtc_auth():
+    """go2rtc's web login: from config.json, or read straight out of go2rtc.yaml (api: username/password)."""
+    if CFG.get("go2rtc_user"):
+        return CFG["go2rtc_user"], CFG.get("go2rtc_pass", "")
+    try:
+        txt = open(os.path.expanduser(CFG["go2rtc_config"])).read()
+    except Exception:
+        return None
+    m = re.search(r"^api:[ \t]*\n((?:[ \t]+.*(?:\n|$))*)", txt, re.M)
+    blk = m.group(1) if m else ""
+    u = re.search(r"^\s+username:\s*[\"']?(.*?)[\"']?\s*$", blk, re.M)
+    p = re.search(r"^\s+password:\s*[\"']?(.*?)[\"']?\s*$", blk, re.M)
+    return (u.group(1), p.group(1)) if u and p else None
+
+
+def go2rtc_headers():
+    a = go2rtc_auth()
+    return {"Authorization": "Basic " + base64.b64encode(("%s:%s" % a).encode()).decode()} if a else {}
+
+
+def g2r():
+    return CFG["go2rtc_url"].rstrip("/")
+
+
+def clip_info(entry, t):
+    m = CAM_RE.match(entry.name)
+    if not m:
+        return None
+    day, hh, mm, ss = m.group(2), m.group(3), m.group(4), m.group(5)
+    try:
+        start = datetime.strptime("%s %s:%s:%s" % (day, hh, mm, ss), "%Y-%m-%d %H:%M:%S").timestamp()
+        stt = entry.stat()
+    except (ValueError, OSError):
+        return None
+    recording = t - stt.st_mtime < 30
+    dur = max(0.0, min((t if recording else stt.st_mtime) - start, 3600.0))
+    seg = 600
+    end = (start // seg + 1) * seg if recording else start + dur
+    return {"name": entry.name, "day": day, "time": "%s:%s" % (hh, mm),
+            "end": datetime.fromtimestamp(round(end / 60) * 60).strftime("%H:%M"),
+            "start": start, "duration": round(dur), "size": stt.st_size, "recording": recording, "mtime": stt.st_mtime}
+
+
+def cam_scan(force=False):
+    t = now()
+    if not force and t - CAM_CACHE["t"] < 8:
+        return CAM_CACHE["clips"]
+    out = []
+    try:
+        with os.scandir(cam_dir()) as it:
+            for e in it:
+                if e.is_file():
+                    c = clip_info(e, t)
+                    if c:
+                        out.append(c)
+    except FileNotFoundError:
+        pass
+    out.sort(key=lambda c: c["start"])
+    CAM_CACHE.update(t=t, clips=out)
+    return out
+
+
+def clip_path(name):
+    if not CAM_RE.match(name or ""):
+        raise web.HTTPNotFound(reason="No such clip")
+    p = os.path.join(cam_dir(), name)
+    if not os.path.isfile(p):
+        raise web.HTTPNotFound(reason="That clip is gone (deleted or older than the keep limit)")
+    return p
+
+
+async def camera_get(request):
+    clips = cam_scan(True)
+    try:
+        du = shutil.disk_usage(cam_dir())
+        disk = {"total": du.total, "free": du.free}
+    except OSError:
+        disk = None
+    online = False
+    try:
+        async with SESSION.get(g2r() + "/api/streams", headers=go2rtc_headers(), timeout=ClientTimeout(total=2)) as r:
+            online = r.status == 200 and CFG["camera_stream"] in (await r.json(content_type=None) or {})
+    except Exception:
+        pass
+    return J({
+        "configured": online or os.path.isdir(cam_dir()), "go2rtc": online, "stream": CFG["camera_stream"],
+        "recording": bool(clips) and now() - clips[-1]["mtime"] < 90,
+        "clips_count": len(clips), "clips_bytes": sum(c["size"] for c in clips),
+        "retention_days": CFG["camera_retention_days"], "disk": disk,
+        "recent": list(reversed(clips[-4:])),
+    })
+
+
+async def camera_days(request):
+    days = {}
+    for c in cam_scan():
+        d = days.setdefault(c["day"], {"day": c["day"], "count": 0, "bytes": 0})
+        d["count"] += 1
+        d["bytes"] += c["size"]
+    # tidy thumbnails whose clip was deleted by the 14-day cleanup
+    names = {c["name"] for c in CAM_CACHE["clips"]}
+    try:
+        for f in os.listdir(thumb_dir()):
+            if f.endswith(".jpg") and f[:-4] not in names:
+                os.remove(os.path.join(thumb_dir(), f))
+    except OSError:
+        pass
+    return J(sorted(days.values(), key=lambda d: d["day"], reverse=True))
+
+
+async def camera_clips(request):
+    day = request.query.get("day", "")
+    return J([c for c in cam_scan() if c["day"] == day])
+
+
+async def camera_clip(request):
+    p = clip_path(request.match_info["name"])
+    resp = web.FileResponse(p, headers={"Content-Type": "video/mp4", "Cache-Control": "no-cache"})
+    if request.query.get("download"):
+        resp.headers["Content-Disposition"] = 'attachment; filename="%s"' % os.path.basename(p)
+    return resp
+
+
+async def make_thumb(src, out):
+    async with THUMB_SEM:
+        for ss in ("3", "0"):
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-v", "error", "-y", "-ss", ss, "-i", src, "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "6", out + ".tmp.jpg",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            try:
+                await asyncio.wait_for(proc.wait(), 25)
+            except asyncio.TimeoutError:
+                proc.kill()
+                continue
+            if os.path.exists(out + ".tmp.jpg") and os.path.getsize(out + ".tmp.jpg") > 0:
+                os.replace(out + ".tmp.jpg", out)
+                return True
+    return False
+
+
+async def camera_thumb(request):
+    name = request.match_info["name"]
+    p = clip_path(name)
+    out = os.path.join(thumb_dir(), name + ".jpg")
+    fresh = os.path.exists(out) and (now() - os.path.getmtime(p) > 30 or now() - os.path.getmtime(out) < 60)
+    if not fresh and not await make_thumb(p, out) and not os.path.exists(out):
+        return err("No picture yet", 404)
+    return web.FileResponse(out, headers={"Content-Type": "image/jpeg", "Cache-Control": "max-age=60"})
+
+
+def delete_clip(name):
+    p = clip_path(name)
+    if now() - os.path.getmtime(p) < 30:
+        return False   # still being recorded
+    os.remove(p)
+    t = os.path.join(thumb_dir(), name + ".jpg")
+    if os.path.exists(t):
+        os.remove(t)
+    return True
+
+
+async def camera_delete(request):
+    b = await body_json(request)
+    names = b.get("names") or []
+    done = 0
+    for n in names[:2000]:
+        try:
+            done += delete_clip(n)
+        except web.HTTPNotFound:
+            pass
+    cam_scan(True)
+    return J({"ok": True, "deleted": done})
+
+
+async def camera_delete_one(request):
+    ok = delete_clip(request.match_info["name"])
+    cam_scan(True)
+    return J({"ok": ok}) if ok else err("That clip is still recording", 409)
+
+
+async def camera_snapshot(request):
+    try:
+        async with SESSION.get(g2r() + "/api/frame.jpeg", params={"src": request.query.get("src", CFG["camera_stream"])},
+                               headers=go2rtc_headers(), timeout=ClientTimeout(total=20)) as r:
+            if r.status != 200:
+                return err("Camera didn't send a picture (%s)" % r.status, 502)
+            return web.Response(body=await r.read(), content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    except Exception as e:
+        return err("Can't reach go2rtc: %s" % e, 502)
+
+
+async def camera_js(request):
+    f = request.match_info["file"]
+    try:
+        async with SESSION.get(g2r() + "/" + f, headers=go2rtc_headers(), timeout=ClientTimeout(total=8)) as r:
+            if r.status != 200:
+                return err("go2rtc answered %s" % r.status, 502)
+            return web.Response(body=await r.read(), content_type="application/javascript", headers={"Cache-Control": "max-age=3600"})
+    except Exception as e:
+        return err("Can't reach go2rtc: %s" % e, 502)
+
+
+async def camera_ws(request):
+    """Relays go2rtc's live-view websocket (WebRTC signalling / MSE video) so the app only talks to the hub."""
+    src = request.query.get("src") or CFG["camera_stream"]
+    ws = web.WebSocketResponse(heartbeat=30, max_msg_size=0)
+    await ws.prepare(request)
+    url = "ws" + g2r()[4:] + "/api/ws?src=" + quote(src)
+    try:
+        async with SESSION.ws_connect(url, headers=go2rtc_headers(), heartbeat=30, max_msg_size=0) as up:
+            async def pump(a, b):
+                async for m in a:
+                    if m.type == WSMsgType.TEXT:
+                        await b.send_str(m.data)
+                    elif m.type == WSMsgType.BINARY:
+                        await b.send_bytes(m.data)
+                    else:
+                        break
+            tasks = [asyncio.ensure_future(pump(ws, up)), asyncio.ensure_future(pump(up, ws))]
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in tasks:
+                t.cancel()
+    except Exception as e:
+        log("camera ws:", repr(e))
+        if not ws.closed:
+            await ws.send_str(json.dumps({"type": "error", "value": "Can't reach go2rtc on the Pi"}))
+    finally:
+        if not ws.closed:
+            await ws.close()
+    return ws
+
+
 # ================================================================== raw proxy to LM Studio (for other tools)
 HOP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive", "accept-encoding",
        "content-encoding", "origin", "referer", "upgrade", "te", "trailer"}
@@ -1820,6 +2073,16 @@ def make_app():
     r.add_get("/hub/home", home_get)
     r.add_post("/hub/home/relay", home_relay)
     r.add_get("/hub/home/history", home_history)
+    r.add_get("/hub/camera", camera_get)
+    r.add_get("/hub/camera/days", camera_days)
+    r.add_get("/hub/camera/clips", camera_clips)
+    r.add_get("/hub/camera/clip/{name}", camera_clip)
+    r.add_delete("/hub/camera/clip/{name}", camera_delete_one)
+    r.add_get("/hub/camera/thumb/{name}", camera_thumb)
+    r.add_post("/hub/camera/delete", camera_delete)
+    r.add_get("/hub/camera/snapshot", camera_snapshot)
+    r.add_get("/hub/camera/ws", camera_ws)
+    r.add_get(r"/hub/camera/{file:video-(?:rtc|stream)\.js}", camera_js)
     r.add_post("/agent/poll", agent_poll)
     r.add_post("/agent/result", agent_result)
     r.add_get("/agent/file/{id}", agent_file)
