@@ -38,7 +38,7 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None
 
-VERSION = "2.3.1"
+VERSION = "2.4.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 DROPS = os.path.join(DATA, "drops")
@@ -65,6 +65,7 @@ DEFAULTS = {
     "camera_retention_days": 14,
     "go2rtc_url": "http://127.0.0.1:1984",
     "go2rtc_config": "~/go2rtc/go2rtc.yaml",
+    "motion_stream": "room_sd",
 }
 CFG_PATH = os.path.join(HERE, "config.json")
 CFG = dict(DEFAULTS)
@@ -1606,6 +1607,9 @@ async def device_report(request):
         db.execute("INSERT INTO readings(device,ts,data) VALUES(?,?,?)", (did, t, json.dumps(d["readings"])))
         db.execute("DELETE FROM readings WHERE ts<?", (t - 30 * 86400,))
     db.commit()
+    mv = (d["readings"] or {}).get("motion")
+    if mv not in (None, 0, False, "0", "false", "no") and motion_cfg()["enabled"]:
+        asyncio.ensure_future(motion_event(1.0, d["name"]))
     return J({"ok": True, "relays": kv_get("relays_" + did, {})})
 
 
@@ -1931,6 +1935,7 @@ async def camera_worker():
                 th = os.path.join(thumb_dir(), c["name"] + ".jpg")
                 if not os.path.exists(th):
                     await make_thumb(p, th)
+            motion_prune()
             # snapshots of in-progress clips older than 15 min
             for f in os.listdir(snap_dir()):
                 fp = os.path.join(snap_dir(), f)
@@ -2048,6 +2053,181 @@ async def camera_ws(request):
     return ws
 
 
+# ================================================================== motion detection (runs on the Pi, works with the app closed)
+db.executescript("""
+CREATE TABLE IF NOT EXISTS motion_events(id TEXT PRIMARY KEY, ts REAL, source TEXT, score REAL, snap TEXT, clip TEXT, offset REAL);
+CREATE INDEX IF NOT EXISTS idx_motion_ts ON motion_events(ts);
+""")
+db.commit()
+MOTION_DEFAULT = {"enabled": False, "sensitivity": "medium", "cooldown": 60}
+MOTION_SENS = {"low": 0.035, "medium": 0.015, "high": 0.006}   # share of the picture that has to change
+MOTION = {"status": "off", "level": 0.0, "last_event": 0.0, "error": "", "cfg_at": 0.0, "cfg": dict(MOTION_DEFAULT)}
+
+
+def motion_cfg(fresh=False):
+    if fresh or now() - MOTION["cfg_at"] > 2:
+        c = dict(MOTION_DEFAULT)
+        c.update(kv_get("motion", {}))
+        MOTION["cfg"], MOTION["cfg_at"] = c, now()
+    return MOTION["cfg"]
+
+
+def events_dir():
+    d = os.path.join(os.path.dirname(cam_dir().rstrip("/")), "events")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def clip_at(t):
+    """The recording that contains moment t, and how many seconds into it."""
+    best = None
+    for c in cam_scan(True):
+        if c["start"] <= t + 1:
+            best = c
+    return (best["name"], max(0.0, t - best["start"])) if best else (None, 0.0)
+
+
+async def motion_event(score, source):
+    t = now()
+    c = motion_cfg()
+    if t - MOTION["last_event"] < max(10, int(c.get("cooldown") or 60)):
+        return None
+    MOTION["last_event"] = t
+    eid = new_id()
+    snap = os.path.join(events_dir(), eid + ".jpg")
+    try:
+        async with SESSION.get(g2r() + "/api/frame.jpeg", params={"src": CFG["camera_stream"]}, headers=go2rtc_headers(),
+                               timeout=ClientTimeout(total=15)) as r:
+            if r.status == 200:
+                with open(snap, "wb") as f:
+                    f.write(await r.read())
+    except Exception as e:
+        log("motion snapshot failed:", e)
+    clip, offset = clip_at(t)
+    db.execute("INSERT INTO motion_events(id,ts,source,score,snap,clip,offset) VALUES(?,?,?,?,?,?,?)",
+               (eid, t, source, round(score, 4), snap if os.path.exists(snap) else "", clip, offset))
+    db.commit()
+    when = datetime.fromtimestamp(t).strftime("%H:%M")
+    log("Motion:", source, "score", round(score, 3))
+    asyncio.ensure_future(push("🏃 Movement in your room", "%s · %s. Tap to watch." % (when, source), "/?tab=home&event=" + eid, "motion-" + eid))
+    return eid
+
+
+async def motion_loop():
+    """Watches the small camera stream (4 pictures a second, 80x45 grey) and compares each one with the recent past."""
+    W, H = 80, 45
+    N = W * H
+    await asyncio.sleep(15)
+    while True:
+        c = motion_cfg()
+        if not c["enabled"]:
+            MOTION.update(status="off", level=0.0)
+            await asyncio.sleep(3)
+            continue
+        src = "rtsp://127.0.0.1:8554/" + CFG.get("motion_stream", "room_sd")
+        proc = await asyncio.create_subprocess_exec(
+            "nice", "-n", "10", "ffmpeg", "-v", "error", "-rtsp_transport", "tcp", "-i", src, "-an",
+            "-vf", "fps=4,scale=%d:%d,format=gray" % (W, H), "-f", "rawvideo", "pipe:1",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        MOTION.update(status="starting", error="")
+        bg, hits = None, 0
+        try:
+            while motion_cfg()["enabled"]:
+                frame = await asyncio.wait_for(proc.stdout.readexactly(N), 30)
+                if bg is None:
+                    bg = list(frame)
+                    MOTION["status"] = "watching"
+                    continue
+                changed = 0
+                for i in range(N):
+                    d = frame[i] - bg[i]
+                    if d > 22 or d < -22:
+                        changed += 1
+                    bg[i] += (frame[i] - bg[i]) * 0.15      # slowly follow lighting changes
+                frac = changed / N
+                MOTION["level"] = round(frac, 4)
+                if frac > 0.6:            # whole picture changed: lights on/off or night-vision switching
+                    bg, hits = list(frame), 0
+                    continue
+                if frac > MOTION_SENS.get(motion_cfg()["sensitivity"], 0.015):
+                    hits += 1
+                    if hits >= 2:         # two pictures in a row (half a second) = real movement, not noise
+                        await motion_event(frac, "Camera")
+                        hits = 0
+                else:
+                    hits = 0
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError) as e:
+            MOTION.update(status="reconnecting", error="No picture from the camera")
+            log("motion: stream ended, retrying")
+        except Exception as e:
+            MOTION.update(status="error", error=str(e))
+            log("motion error:", repr(e))
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        await asyncio.sleep(5)
+
+
+def event_row(r):
+    return {"id": r["id"], "ts": r["ts"], "source": r["source"], "score": r["score"], "has_snap": bool(r["snap"]),
+            "clip": r["clip"], "offset": r["offset"], "day": datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d"),
+            "time": datetime.fromtimestamp(r["ts"]).strftime("%H:%M:%S")}
+
+
+async def motion_get(request):
+    c = motion_cfg(True)
+    rows = db.execute("SELECT * FROM motion_events ORDER BY ts DESC LIMIT 60").fetchall()
+    return J({"settings": c, "status": MOTION["status"] if c["enabled"] else "off", "level": MOTION["level"],
+              "threshold": MOTION_SENS.get(c["sensitivity"], 0.015), "error": MOTION["error"],
+              "events": [event_row(r) for r in rows]})
+
+
+async def motion_put(request):
+    b = await body_json(request)
+    c = motion_cfg(True)
+    if "enabled" in b:
+        c["enabled"] = bool(b["enabled"])
+    if b.get("sensitivity") in MOTION_SENS:
+        c["sensitivity"] = b["sensitivity"]
+    if "cooldown" in b:
+        c["cooldown"] = max(10, min(3600, int(b["cooldown"] or 60)))
+    kv_set("motion", c)
+    motion_cfg(True)
+    return await motion_get(request)
+
+
+async def motion_snap(request):
+    r = db.execute("SELECT snap FROM motion_events WHERE id=?", (request.match_info["id"],)).fetchone()
+    if not r or not r["snap"] or not os.path.exists(r["snap"]):
+        return err("No picture", 404)
+    return web.FileResponse(r["snap"], headers={"Content-Type": "image/jpeg", "Cache-Control": "max-age=86400"})
+
+
+async def motion_clear(request):
+    for r in db.execute("SELECT snap FROM motion_events").fetchall():
+        if r["snap"] and os.path.exists(r["snap"]):
+            os.remove(r["snap"])
+    db.execute("DELETE FROM motion_events")
+    db.commit()
+    return J({"ok": True})
+
+
+async def motion_test(request):
+    MOTION["last_event"] = 0
+    eid = await motion_event(0, "Test")
+    return J({"ok": bool(eid), "id": eid})
+
+
+def motion_prune():
+    cutoff = now() - CFG["camera_retention_days"] * 86400
+    for r in db.execute("SELECT snap FROM motion_events WHERE ts<?", (cutoff,)).fetchall():
+        if r["snap"] and os.path.exists(r["snap"]):
+            os.remove(r["snap"])
+    db.execute("DELETE FROM motion_events WHERE ts<?", (cutoff,))
+    db.commit()
+
+
 # ================================================================== raw proxy to LM Studio (for other tools)
 HOP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive", "accept-encoding",
        "content-encoding", "origin", "referer", "upgrade", "te", "trailer"}
@@ -2095,7 +2275,7 @@ async def on_startup(app):
     db.execute("UPDATE messages SET status='error', meta=json_set(COALESCE(meta,'{}'),'$.error','Interrupted (the Pi restarted)') "
                "WHERE status NOT IN ('done','error','stopped')")
     db.commit()
-    app["tasks"] = [asyncio.ensure_future(scheduler()), asyncio.ensure_future(camera_worker())]
+    app["tasks"] = [asyncio.ensure_future(scheduler()), asyncio.ensure_future(camera_worker()), asyncio.ensure_future(motion_loop())]
     # device server for ESP32s on the home network
     dev = web.Application(middlewares=[mw])
     dev.router.add_post("/home/report", device_report)
@@ -2166,6 +2346,11 @@ def make_app():
     r.add_get("/hub/camera/thumb/{name}", camera_thumb)
     r.add_get("/hub/camera/snap/{name}", camera_snap)
     r.add_post("/hub/camera/delete", camera_delete)
+    r.add_get("/hub/camera/motion", motion_get)
+    r.add_put("/hub/camera/motion", motion_put)
+    r.add_post("/hub/camera/motion/test", motion_test)
+    r.add_delete("/hub/camera/motion/events", motion_clear)
+    r.add_get("/hub/camera/motion/{id}.jpg", motion_snap)
     r.add_get("/hub/camera/snapshot", camera_snapshot)
     r.add_get("/hub/camera/ws", camera_ws)
     r.add_get(r"/hub/camera/{file:video-(?:rtc|stream)\.js}", camera_js)
