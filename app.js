@@ -1,7 +1,7 @@
 /* Home AI v2 — app */
 (() => {
 "use strict";
-const VERSION = "2.3.3";
+const VERSION = "2.4.0";
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -1071,6 +1071,12 @@ async function startLive() {
     el.src = base() + "/hub/camera/ws?src=" + encodeURIComponent(st.cam.stream || "room");
     live.el = el;
     const fix = () => { const v = el.video || el.querySelector("video"); if (v) { v.controls = false; v.muted = live.muted; v.playsInline = true; v.addEventListener("playing", () => { $("#camMsg").textContent = ""; $("#camCard").classList.add("playing"); }); } else setTimeout(fix, 100); };
+    clearInterval(live.catchup);
+    live.catchup = setInterval(() => {   // stay close to real time if the stream ever buffers up
+      const v = camVideo(); if (!v || v.srcObject || !v.buffered.length) return;
+      const end = v.buffered.end(v.buffered.length - 1);
+      if (end - v.currentTime > 1.5) v.currentTime = end - 0.3;
+    }, 2000);
     fix();
     $("#camMsg").textContent = "Starting live view…";
   } catch (e) { $("#camMsg").textContent = "Live view failed to load: " + e.message; }
@@ -1078,6 +1084,7 @@ async function startLive() {
 }
 function stopLive() {
   stopTalk();
+  clearInterval(live.catchup);
   if (!live.el) return;
   try { live.el.ondisconnect && live.el.ondisconnect(); } catch {}
   live.el.remove(); live.el = null;
@@ -1191,6 +1198,8 @@ function clipTile(k, sel) {
     <span class="cl">${esc(k.time)}–${esc(k.end)}<small>${fmtBytes(k.size)}</small></span></button>`;
 }
 async function openRecordings(day, playName) {
+  if (talk.pc || talk.mic) { stopTalk(); toast("Talk turned off while you watch recordings"); }
+  if (!live.muted) toggleListen();
   RB.selecting = false; RB.sel.clear(); RB.playing = null; RB.share = null;
   openSheet(`<div class="grab"></div><div id="recBody"><div class="faint small">Loading…</div></div>`, recClick, "tall");
   st.onSheetClose = () => { RB.playing = null; RB.share = null; };
@@ -1225,19 +1234,31 @@ function playClip(k) {
   RB.playing = k; RB.share = null;
   const list = RB.clips, i = list.findIndex(x => x.name === k.name);
   const prev = list[i - 1], next = list[i + 1];
-  $("#recBody").innerHTML = `<h3><button class="ibtn" data-back aria-label="Back">${icon("left")}</button><span class="grow">${esc(dayLabel(k.day))} · ${esc(k.time)}–${esc(k.end)}</span><button class="ibtn" data-close aria-label="Close">${icon("x")}</button></h3>
-    <video class="player" id="recPlayer" src="${esc(camUrl("clip", k.name))}" controls playsinline autoplay muted preload="metadata"></video>
-    <div class="spread small faint" style="margin:8px 2px 12px"><span>${fmtBytes(k.size)}${k.recording ? " · still recording" : ""}</span><span>${k.name}</span></div>
+  // the clip still being recorded: the Pi makes a copy "up to now" so it plays and seeks normally
+  const src = k.recording ? camUrl("snap", k.name) + "?t=" + Date.now() : camUrl("clip", k.name);
+  $("#recBody").innerHTML = `<h3><button class="ibtn" data-back aria-label="Back">${icon("left")}</button><span class="grow">${esc(dayLabel(k.day))} · ${esc(k.time)}–${k.recording ? "now" : esc(k.end)}</span><button class="ibtn" data-close aria-label="Close">${icon("x")}</button></h3>
+    <div class="player-wrap"><video class="player" id="recPlayer" src="${esc(src)}" controls playsinline preload="auto"></video><div class="player-msg" id="playerMsg">${k.recording ? "Getting everything recorded so far…" : "Loading…"}</div></div>
+    <div class="spread small faint" style="margin:8px 2px 12px"><span>${k.recording ? '<span class="rec-dot"></span>Recording now · plays up to when you opened it' : fmtBytes(k.size)}</span>${k.recording ? "" : `<span>${k.name}</span>`}</div>
+    ${k.recording ? `<div class="play-actions two"><button class="btn sm" data-refresh>${icon("refresh")}Update to now</button><button class="btn sm" data-golive>${icon("film")}Back to live view</button></div><div style="height:8px"></div>` : ""}
     <div class="play-actions">
       <button class="btn sm" data-nav="${prev ? prev.name : ""}" ${prev ? "" : "disabled"}>${icon("left")}Earlier</button>
       <button class="btn sm primary" data-save>${icon("save")}<span>Save to Photos</span></button>
       <button class="btn sm" data-nav="${next ? next.name : ""}" ${next ? "" : "disabled"}>Later${icon("right")}</button>
     </div>
     <button class="btn danger" data-del style="width:100%;margin-top:12px" ${k.recording ? "disabled" : ""}>${icon("trash")}${k.recording ? "Recording now — can't delete yet" : "Delete this clip"}</button>`;
+  const v = $("#recPlayer");
+  v.addEventListener("loadedmetadata", () => {
+    $("#playerMsg").textContent = "";
+    // recording clip: start 30 s before "now" so the latest moments are right there; scrub back for more
+    if (k.recording && isFinite(v.duration) && v.duration > 40) v.currentTime = v.duration - 30;
+  }, { once: true });
+  v.addEventListener("error", () => { $("#playerMsg").textContent = k.recording ? "This clip only just started. Tap “Update to now” in a few seconds." : "Couldn't play this clip. Try again in a moment."; });
+  v.muted = false;
+  v.play().catch(() => { v.muted = true; v.play().catch(() => {}); });
 }
 async function saveClip(btn) {
   const k = RB.playing; if (!k) return;
-  const url = camUrl("clip", k.name);
+  const url = k.recording ? ($("#recPlayer") && $("#recPlayer").src) || camUrl("snap", k.name) + "?t=" + Date.now() : camUrl("clip", k.name);
   const label = btn.querySelector("span");
   const canFiles = navigator.canShare && navigator.canShare({ files: [new File([""], "x.mp4", { type: "video/mp4" })] });
   if (!canFiles) { const a = document.createElement("a"); a.href = url + "?download=1"; a.download = k.name; document.body.appendChild(a); a.click(); a.remove(); toast("Downloading " + k.name); return; }
@@ -1281,6 +1302,8 @@ async function recClick(e) {
     return playClip(k);
   }
   if (t.closest("[data-back]")) { RB.playing = null; return renderRecs(); }
+  if (t.closest("[data-refresh]") && RB.playing) { await loadClips(); const k = RB.clips.find(x => x.name === RB.playing.name) || RB.playing; return playClip(k); }
+  if (t.closest("[data-golive]")) { closeSheet(); return; }
   const n = t.closest("[data-nav]"); if (n && n.dataset.nav) { const k = RB.clips.find(x => x.name === n.dataset.nav); if (k) return playClip(k); }
   const sv = t.closest("[data-save]"); if (sv) return saveClip(sv);
   if (t.closest("[data-del]")) {
