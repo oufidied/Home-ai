@@ -38,7 +38,7 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None
 
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 DROPS = os.path.join(DATA, "drops")
@@ -1718,7 +1718,7 @@ async def gw_agent_compat(request):
 # ================================================================== camera (go2rtc live view + recordings on the HDD)
 CAM_RE = re.compile(r"^([A-Za-z0-9-]+)_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})\.mp4$")
 CAM_CACHE = {"t": 0, "clips": []}
-THUMB_SEM = asyncio.Semaphore(2)
+THUMB_SEM = asyncio.Semaphore(1)
 
 
 def cam_dir():
@@ -1848,26 +1848,34 @@ async def camera_clips(request):
 
 async def camera_clip(request):
     p = clip_path(request.match_info["name"])
+    if now() - os.path.getmtime(p) > 30 and is_fragmented(p):
+        await finalize_clip(p)
     resp = web.FileResponse(p, headers={"Content-Type": "video/mp4", "Cache-Control": "no-cache"})
     if request.query.get("download"):
         resp.headers["Content-Disposition"] = 'attachment; filename="%s"' % os.path.basename(p)
     return resp
 
 
+async def run_ffmpeg(args, timeout=60):
+    """Runs ffmpeg at low priority so it never gets in the way of the live view."""
+    proc = await asyncio.create_subprocess_exec("nice", "-n", "15", "ffmpeg", "-v", "error", "-y", *args,
+                                                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return False
+    return proc.returncode == 0
+
+
 async def make_thumb(src, out):
+    """Picture from the clip's first keyframe only (no full decode = light on the Pi)."""
     async with THUMB_SEM:
-        for ss in ("3", "0"):
-            proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-v", "error", "-y", "-ss", ss, "-i", src, "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "6", out + ".tmp.jpg",
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-            try:
-                await asyncio.wait_for(proc.wait(), 25)
-            except asyncio.TimeoutError:
-                proc.kill()
-                continue
-            if os.path.exists(out + ".tmp.jpg") and os.path.getsize(out + ".tmp.jpg") > 0:
-                os.replace(out + ".tmp.jpg", out)
-                return True
+        tmp = out + ".tmp.jpg"
+        ok = await run_ffmpeg(["-skip_frame", "nokey", "-i", src, "-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "6", tmp], 30)
+        if ok and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+            os.replace(tmp, out)
+            return True
     return False
 
 
@@ -1875,10 +1883,87 @@ async def camera_thumb(request):
     name = request.match_info["name"]
     p = clip_path(name)
     out = os.path.join(thumb_dir(), name + ".jpg")
-    fresh = os.path.exists(out) and (now() - os.path.getmtime(p) > 30 or now() - os.path.getmtime(out) < 60)
-    if not fresh and not await make_thumb(p, out) and not os.path.exists(out):
+    if not os.path.exists(out) and not await make_thumb(p, out):
         return err("No picture yet", 404)
-    return web.FileResponse(out, headers={"Content-Type": "image/jpeg", "Cache-Control": "max-age=60"})
+    return web.FileResponse(out, headers={"Content-Type": "image/jpeg", "Cache-Control": "max-age=86400"})
+
+
+# --- finished clips are rewritten once into a normal MP4 (index at the front), which iPhones play and seek instantly.
+#     While recording they stay "fragmented" so a power cut never loses more than a few seconds.
+FINAL_LOCK = asyncio.Lock()
+
+
+def is_fragmented(path):
+    try:
+        with open(path, "rb") as f:
+            return b"mvex" in f.read(16384)
+    except OSError:
+        return False
+
+
+async def finalize_clip(path):
+    async with FINAL_LOCK:
+        if not os.path.exists(path) or not is_fragmented(path):
+            return True
+        st_ = os.stat(path)
+        tmp = path + ".final.tmp"
+        ok = await run_ffmpeg(["-i", path, "-map", "0", "-c", "copy", "-tag:v", "hvc1", "-movflags", "+faststart", "-f", "mp4", tmp], 180)
+        if ok and os.path.exists(tmp) and os.path.getsize(tmp) > 0.8 * st_.st_size:
+            os.utime(tmp, (st_.st_atime, st_.st_mtime))   # keep the original time, so the 14-day cleanup still works
+            os.replace(tmp, path)
+            return True
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return False
+
+
+async def camera_worker():
+    """Every 30 s: tidy up finished clips (normal MP4 + thumbnail) so Recordings opens fast."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            for c in reversed(cam_scan(True)):
+                if c["recording"]:
+                    continue
+                p = os.path.join(cam_dir(), c["name"])
+                if is_fragmented(p):
+                    await finalize_clip(p)
+                th = os.path.join(thumb_dir(), c["name"] + ".jpg")
+                if not os.path.exists(th):
+                    await make_thumb(p, th)
+            # snapshots of in-progress clips older than 15 min
+            for f in os.listdir(snap_dir()):
+                fp = os.path.join(snap_dir(), f)
+                if now() - os.path.getmtime(fp) > 900:
+                    os.remove(fp)
+        except Exception as e:
+            log("camera worker:", repr(e))
+        await asyncio.sleep(30)
+
+
+def snap_dir():
+    d = os.path.join(os.path.dirname(cam_dir().rstrip("/")), "snaps")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+SNAP_LOCK = asyncio.Lock()
+
+
+async def camera_snap(request):
+    """The clip that's still recording, copied up to 'now' as a normal MP4 (?t= keeps one copy per viewing)."""
+    name = request.match_info["name"]
+    p = clip_path(name)
+    t = re.sub(r"\D", "", request.query.get("t", ""))[:16] or "0"
+    out = os.path.join(snap_dir(), "%s.%s.mp4" % (name[:-4], t))
+    async with SNAP_LOCK:
+        if not os.path.exists(out):
+            tmp = out + ".tmp"
+            ok = await run_ffmpeg(["-i", p, "-map", "0", "-c", "copy", "-tag:v", "hvc1", "-movflags", "+faststart", "-f", "mp4", tmp], 120)
+            if not ok or not os.path.exists(tmp):
+                return err("Couldn't read the clip that's recording", 500)
+            os.replace(tmp, out)
+    return web.FileResponse(out, headers={"Content-Type": "video/mp4", "Cache-Control": "no-cache"})
 
 
 def delete_clip(name):
@@ -2010,7 +2095,7 @@ async def on_startup(app):
     db.execute("UPDATE messages SET status='error', meta=json_set(COALESCE(meta,'{}'),'$.error','Interrupted (the Pi restarted)') "
                "WHERE status NOT IN ('done','error','stopped')")
     db.commit()
-    app["tasks"] = [asyncio.ensure_future(scheduler())]
+    app["tasks"] = [asyncio.ensure_future(scheduler()), asyncio.ensure_future(camera_worker())]
     # device server for ESP32s on the home network
     dev = web.Application(middlewares=[mw])
     dev.router.add_post("/home/report", device_report)
@@ -2079,6 +2164,7 @@ def make_app():
     r.add_get("/hub/camera/clip/{name}", camera_clip)
     r.add_delete("/hub/camera/clip/{name}", camera_delete_one)
     r.add_get("/hub/camera/thumb/{name}", camera_thumb)
+    r.add_get("/hub/camera/snap/{name}", camera_snap)
     r.add_post("/hub/camera/delete", camera_delete)
     r.add_get("/hub/camera/snapshot", camera_snapshot)
     r.add_get("/hub/camera/ws", camera_ws)
