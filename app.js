@@ -1,7 +1,7 @@
 /* Home AI v2 — app */
 (() => {
 "use strict";
-const VERSION = "2.4.1";
+const VERSION = "2.5.0";
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -1006,7 +1006,7 @@ async function loadHome() {
   ensureHomeSkeleton();
   const [hm, cam] = await Promise.all([api("/hub/home").catch(() => null), api("/hub/camera").catch(e => ({ error: e.message }))]);
   st.home = hm; st.cam = cam;
-  renderCam(); renderHome();
+  renderCam(); renderHome(); loadMotion();
   if (st.tab === "home" && !document.hidden) startLive();
 }
 $("#homeRefresh").onclick = loadHome;
@@ -1197,7 +1197,7 @@ function clipTile(k, sel) {
       ${RB.selecting ? `<span class="ck">${sel ? icon("check") : ""}</span>` : ""}</span>
     <span class="cl">${esc(k.time)}–${esc(k.end)}<small>${fmtBytes(k.size)}</small></span></button>`;
 }
-async function openRecordings(day, playName) {
+async function openRecordings(day, playName, seekTo) {
   if (talk.pc || talk.mic) { stopTalk(); toast("Talk turned off while you watch recordings"); }
   if (!live.muted) toggleListen();
   RB.selecting = false; RB.sel.clear(); RB.playing = null; RB.share = null;
@@ -1206,7 +1206,7 @@ async function openRecordings(day, playName) {
   try { RB.days = await api("/hub/camera/days"); } catch (e) { $("#recBody").innerHTML = `<div class="card badline">${esc(e.message)}</div>`; return; }
   RB.day = day || (RB.days[0] && RB.days[0].day) || null;
   await loadClips();
-  if (playName) { const k = RB.clips.find(x => x.name === playName); if (k) return playClip(k); }
+  if (playName) { const k = RB.clips.find(x => x.name === playName); if (k) return playClip(k, seekTo); }
   renderRecs();
 }
 async function loadClips() {
@@ -1236,7 +1236,7 @@ function stopPlayer() {
   const v = $("#recPlayer"); if (!v) return;
   try { v.pause(); v.removeAttribute("src"); v.load(); } catch {}
 }
-function playClip(k) {
+function playClip(k, seekTo) {
   stopPlayer();
   RB.playing = k; RB.share = null;
   const list = RB.clips, i = list.findIndex(x => x.name === k.name);
@@ -1257,7 +1257,8 @@ function playClip(k) {
   v.addEventListener("loadedmetadata", () => {
     $("#playerMsg").textContent = "";
     // recording clip: start 30 s before "now" so the latest moments are right there; scrub back for more
-    if (k.recording && isFinite(v.duration) && v.duration > 40) v.currentTime = v.duration - 30;
+    if (seekTo != null && isFinite(v.duration)) v.currentTime = Math.max(0, Math.min(v.duration - 1, seekTo - 3));   // a few seconds before the movement
+    else if (k.recording && isFinite(v.duration) && v.duration > 40) v.currentTime = v.duration - 30;
   }, { once: true });
   v.addEventListener("error", () => { $("#playerMsg").textContent = k.recording ? "This clip only just started. Tap “Update to now” in a few seconds." : "Couldn't play this clip. Try again in a moment."; });
   v.muted = false;
@@ -1336,9 +1337,7 @@ function renderPiCard() {
 }
 function renderHome() {
   const hm = st.home, devs = (hm && hm.devices) || [];
-  let h = `<div class="section"><h2>Motion alerts <span class="tag wip">Next</span></h2><div class="card toggle-row" style="padding:12px 14px">
-      <div class="tx"><b>🏃 Tell me when there's movement</b><small>Motion detection on the Pi itself, with a snapshot in the notification. Free, no Xiaomi plan needed. Your Desk Orb's sensor can trigger it too.</small></div>
-      <label class="switch"><input type="checkbox" disabled aria-label="Motion alerts"><span></span></label></div></div>`;
+  let h = `<div id="motionSection"></div>`;
   if (devs.length) {
     h += `<div class="section"><h2>Devices</h2><div class="devices">` + devs.map(d => {
       const icn = { weather: "🌦️", relay: "💡", sensor: "📟" }[d.kind] || "📟";
@@ -1366,7 +1365,57 @@ function renderHome() {
       <p class="hint">Your ESP32 sends a small JSON report every 30 seconds (readings and relay states) and gets back what the relays should be. There's a ready-to-flash example in the files: <a href="/pi/esp32/home_device.ino" target="_blank" rel="noopener">home_device.ino</a>.</p></div></div>`;
   $("#homeRest").innerHTML = h;
   renderPiCard();
+  renderMotion();
 }
+
+/* ---- motion alerts (detection runs on the Pi, so alerts come even with the app closed) */
+const SENS = [["low", "Low"], ["medium", "Medium"], ["high", "High"]];
+async function loadMotion() {
+  try { st.motion = await api("/hub/camera/motion", { timeout: 8000 }); } catch { st.motion = null; }
+  renderMotion();
+}
+function renderMotion() {
+  const box = $("#motionSection"); if (!box) return;
+  const m = st.motion;
+  if (!m) { box.innerHTML = `<div class="section"><h2>Motion alerts</h2><div class="card faint small">Can't reach the Pi.</div></div>`; return; }
+  const on = m.settings.enabled;
+  const status = !on ? "Off" : m.status === "watching" ? "Watching · alerts even when the app is closed" : m.status === "starting" ? "Starting…" : m.error || "Reconnecting to the camera…";
+  const pct = on && m.threshold ? Math.min(100, m.level / (m.threshold * 3) * 100) : 0;
+  const ev = m.events || [];
+  let h = `<div class="section"><h2>Motion alerts</h2><div class="card motion-card">
+    <div class="toggle-row" style="padding-top:0"><div class="tx"><b>🏃 Tell me when there's movement</b><small>${esc(status)}</small></div>
+      <label class="switch"><input type="checkbox" id="motionToggle" ${on ? "checked" : ""} aria-label="Motion alerts"><span></span></label></div>`;
+  if (on) h += `<div class="field" style="margin:4px 0 10px"><span class="label">Sensitivity</span><div class="seg range">${SENS.map(([v, l]) => `<button class="${m.settings.sensitivity === v ? "on" : ""}" data-sens="${v}">${l}</button>`).join("")}</div></div>
+      <div class="spread small"><span class="muted">Movement right now</span><span class="faint">${m.level >= m.threshold ? "<b style='color:var(--coral)'>Movement</b>" : "Still"}</span></div>
+      <div class="bar meter ${m.level >= m.threshold ? "hot" : ""}"><i style="width:${pct}%"></i><span class="tick" style="left:33.3%"></span></div>
+      <div class="hint">The line is where an alert triggers. Wave at the camera to test it. After an alert it waits ${m.settings.cooldown || 60} s before sending another.</div>
+      <div class="row" style="margin-top:10px"><button class="btn sm" data-mtest>Send a test alert</button></div>`;
+  h += `<p class="hint" style="margin-bottom:0">Alerts arrive as notifications, so make sure they're on in Settings › Notifications.</p></div></div>`;
+  h += `<div class="section"><h2>Recent movement ${ev.length ? `<button data-mclear>Clear</button>` : ""}</h2>`;
+  h += ev.length ? `<div class="card events">${ev.slice(0, 12).map(e => `<button class="event" data-event="${esc(e.id)}">
+      <span class="eth">${e.has_snap ? `<img loading="lazy" src="${esc(base() + "/hub/camera/motion/" + e.id + ".jpg")}" alt="">` : "🏃"}</span>
+      <span class="etx"><b>${esc(dayLabel(e.day))}, ${esc(e.time)}</b><small>${esc(e.source)}${e.clip ? " · tap to watch" : ""}</small></span>${icon("right")}</button>`).join("")}</div>`
+    : `<div class="card faint small">${on ? "Nothing yet. Movement shows up here with a picture." : "Turn on motion alerts to see movement here."}</div>`;
+  box.innerHTML = h + `</div>`;
+}
+async function saveMotion(patch) {
+  try { st.motion = await api("/hub/camera/motion", { method: "PUT", body: patch }); renderMotion(); }
+  catch (e) { toast(e.message); loadMotion(); }
+}
+function openEvent(id) {
+  const e = ((st.motion && st.motion.events) || []).find(x => x.id === id);
+  if (!e) { toast("That movement isn't in the list any more"); return; }
+  if (!e.clip) { toast("No recording was running at that moment"); return; }
+  openRecordings(e.day, e.clip, e.offset);
+}
+$("#homePage").addEventListener("change", e => { if (e.target.id === "motionToggle") saveMotion({ enabled: e.target.checked }); });
+$("#homePage").addEventListener("click", async e => {
+  const sv = e.target.closest("[data-sens]"); if (sv) return saveMotion({ sensitivity: sv.dataset.sens });
+  if (e.target.closest("[data-mtest]")) { try { await api("/hub/camera/motion/test", { method: "POST" }); toast("Test alert sent. Check your notifications."); loadMotion(); } catch (er) { toast(er.message); } return; }
+  if (e.target.closest("[data-mclear]")) { if (confirm("Clear the movement list? Recordings aren't deleted.")) { await api("/hub/camera/motion/events", { method: "DELETE" }).catch(() => {}); loadMotion(); } return; }
+  const ev = e.target.closest("[data-event]"); if (ev) openEvent(ev.dataset.event);
+});
+setInterval(() => { if (st.tab === "home" && !document.hidden && st.motion && st.motion.settings.enabled && !$("#sheet").classList.contains("open")) loadMotion(); }, 2500);
 $("#homePage").addEventListener("change", async e => {
   const r = e.target.closest("[data-relay]"); if (!r) return;
   try { await api("/hub/home/relay", { method: "POST", body: { device: r.dataset.dev, relay: r.dataset.relay, on: r.checked } }); toast("Sent. The device picks it up on its next check-in."); }
@@ -1641,6 +1690,7 @@ function handleUrl(u) {
   const q = new URL(u, location.href).searchParams;
   if (q.get("tab")) setTab(q.get("tab"));
   if (q.get("chat")) { setTab("chat"); openChat(q.get("chat")); }
+  if (q.get("event")) { setTab("home"); loadMotion().then(() => openEvent(q.get("event"))); }
 }
 
 function fitViewport() {
