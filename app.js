@@ -1,7 +1,7 @@
 /* Home AI v2 — app */
 (() => {
 "use strict";
-const VERSION = "2.3.2";
+const VERSION = "2.3.3";
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -1087,7 +1087,7 @@ function stopLive() {
 function camVideo() { return live.el && (live.el.video || live.el.querySelector("video")); }
 /* Listen and Talk are separate switches: Listen = hear the room, Talk = the room hears you. */
 function applyAudio() {
-  const lv = camVideo(), tv = talk.on && talk.el && (talk.el.video || talk.el.querySelector("video"));
+  const lv = camVideo(), tv = talk.on && talk.audio;
   // while talking, the room's sound comes through the talk link (echo-cancelled); otherwise through the live view
   if (lv) { lv.muted = tv ? true : live.muted; if (!lv.muted) lv.play().catch(() => {}); }
   if (tv) { tv.muted = live.muted; if (!tv.muted) tv.play().catch(() => {}); }
@@ -1098,44 +1098,74 @@ function toggleListen() {
   $("#camListen").innerHTML = icon(live.muted ? "mute" : "speaker") + `<span>${live.muted ? "Listen" : "Listening"}</span>`;
   $("#camListen").classList.toggle("on", !live.muted);
 }
-/* Talk: a separate, mic-only WebRTC link to the camera's speaker, so the live view keeps playing */
-const talk = { el: null, timer: null, on: false };
+/* Talk: our own small WebRTC link that only carries your mic to the camera's speaker
+   (and the room's sound back, for echo-free listening), so the live view keeps playing. */
+const talk = { pc: null, ws: null, mic: null, audio: null, timer: null, on: false, t0: 0 };
 function setTalkBtn(state) {
   const b = $("#camTalk"); if (!b) return;
   b.classList.toggle("on", state === "on"); b.classList.toggle("wait", state === "connecting");
   b.innerHTML = icon("mic") + `<span>${state === "on" ? "Talking… tap to stop" : state === "connecting" ? "Connecting mic…" : "Talk"}</span>`;
 }
 async function toggleTalk() {
-  if (talk.el) { stopTalk(); toast("Mic off"); return; }
+  if (talk.pc || talk.mic) { stopTalk(); toast("Mic off"); return; }
   if (!camOnline()) return;
   setTalkBtn("connecting");
+  // ask for the mic straight away, inside the tap (iPhones are strict about this)
   try {
-    if (!customElements.get("video-stream")) await import(base() + "/hub/camera/video-stream.js");
-    const el = document.createElement("video-stream");
-    el.mode = "webrtc";
-    el.media = "audio,microphone";
-    el.background = true;
-    el.visibilityCheck = false;
-    el.style.display = "none";
-    document.body.appendChild(el);
-    el.src = base() + "/hub/camera/ws?src=" + encodeURIComponent(st.cam.stream || "room");
-    talk.el = el;
-    const t0 = Date.now();
-    talk.timer = setInterval(() => {
-      const s = el.pc && el.pc.connectionState;
-      if (s === "connected") {
-        clearInterval(talk.timer); talk.timer = null; talk.on = true; setTalkBtn("on");
-        applyAudio();
-        toast(live.muted ? "Your mic is on. Tap Listen to hear the room too." : "Your mic is on. The room can hear you.");
-      }
-      else if (s === "failed" || Date.now() - t0 > 15000) { stopTalk(); toast("Couldn't connect your mic to the camera. The live view is fine.", 4500); }
-    }, 300);
+    talk.mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (e) {
+    stopTalk();
+    toast(e.name === "NotAllowedError" ? "Microphone blocked. Allow it for Home AI in iPhone Settings." : "Couldn't open the mic: " + e.message, 5000);
+    return;
+  }
+  try {
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+    talk.pc = pc;
+    talk.mic.getAudioTracks().forEach(t => pc.addTransceiver(t, { direction: "sendonly" }));
+    pc.addTransceiver("audio", { direction: "recvonly" });
+    const audio = new Audio(); audio.autoplay = true; audio.playsInline = true; audio.muted = true; talk.audio = audio;
+    pc.ontrack = ev => { audio.srcObject = ev.streams[0] || new MediaStream([ev.track]); applyAudio(); };
+    const url = base().replace(/^http/, "ws") + "/hub/camera/ws?src=" + encodeURIComponent(st.cam.stream || "room");
+    const ws = new WebSocket(url); talk.ws = ws;
+    pc.onicecandidate = ev => { if (ev.candidate && ws.readyState === 1) ws.send(JSON.stringify({ type: "webrtc/candidate", value: ev.candidate.candidate })); };
+    ws.onmessage = async ev => {
+      let m; try { m = JSON.parse(ev.data); } catch { return; }
+      if (m.type === "webrtc/answer") await pc.setRemoteDescription({ type: "answer", sdp: m.value });
+      else if (m.type === "webrtc/candidate" && m.value) pc.addIceCandidate({ candidate: m.value, sdpMid: "0" }).catch(() => {});
+      else if (m.type === "error") { stopTalk(); toast("Camera said: " + m.value, 5000); }
+    };
+    ws.onopen = async () => {
+      const offer = await pc.createOffer(); await pc.setLocalDescription(offer);
+      ws.send(JSON.stringify({ type: "webrtc/offer", value: pc.localDescription.sdp }));
+    };
+    talk.t0 = Date.now();
+    talk.timer = setInterval(talkCheck, 700);
   } catch (e) { stopTalk(); toast("Mic failed: " + e.message, 4500); }
+}
+async function talkCheck() {
+  const pc = talk.pc; if (!pc) return;
+  const s = pc.connectionState;
+  if (s === "failed" || (!talk.on && Date.now() - talk.t0 > 15000)) { stopTalk(); toast("Couldn't connect your mic to the camera. The live view is fine.", 4500); return; }
+  if (s !== "connected") return;
+  let sent = 0;
+  try { (await pc.getStats()).forEach(r => { if (r.type === "outbound-rtp" && r.kind === "audio") sent += r.packetsSent || 0; }); } catch {}
+  const tr = talk.mic && talk.mic.getAudioTracks()[0];
+  if (!talk.on) {
+    talk.on = true; setTalkBtn("on"); applyAudio();
+    toast(live.muted ? "Your mic is on. Tap Listen to hear the room too." : "Your mic is on. The room can hear you.");
+  }
+  if (Date.now() - talk.t0 > 6000 && !sent && !talk.warned) {
+    talk.warned = true;
+    toast("Your phone isn't sending any sound" + (tr && tr.muted ? " (iPhone muted the mic)" : "") + ". Try stopping and starting Talk.", 6000);
+  }
 }
 function stopTalk() {
   clearInterval(talk.timer); talk.timer = null;
-  if (talk.el) { try { talk.el.ondisconnect && talk.el.ondisconnect(); } catch {} talk.el.remove(); talk.el = null; }
-  talk.on = false;
+  if (talk.ws) { try { talk.ws.close(); } catch {} }
+  if (talk.pc) { try { talk.pc.close(); } catch {} }
+  if (talk.mic) talk.mic.getTracks().forEach(t => t.stop());
+  if (talk.audio) { talk.audio.srcObject = null; }
+  Object.assign(talk, { pc: null, ws: null, mic: null, audio: null, on: false, warned: false });
   applyAudio();
   setTalkBtn("off");
 }
