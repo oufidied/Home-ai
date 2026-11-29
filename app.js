@@ -1,7 +1,7 @@
 /* Home AI v2 — app */
 (() => {
 "use strict";
-const VERSION = "2.3.0";
+const VERSION = "2.3.1";
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -1016,7 +1016,7 @@ function ensureHomeSkeleton() {
 }
 
 /* ---- camera card (built once, so the live video isn't torn down on refresh) */
-const live = { el: null, muted: true, talk: false, starting: false };
+const live = { el: null, muted: true, starting: false };
 const camUrl = (kind, name) => base() + "/hub/camera/" + kind + "/" + name;
 function camOnline() { return st.cam && !st.cam.error && st.cam.configured; }
 function renderCam() {
@@ -1063,8 +1063,8 @@ async function startLive() {
   try {
     if (!customElements.get("video-stream")) await import(base() + "/hub/camera/video-stream.js");
     const el = document.createElement("video-stream");
-    el.mode = live.talk ? "webrtc" : "webrtc,mse,hls,mjpeg";
-    el.media = live.talk ? "video,audio,microphone" : "video,audio";
+    el.mode = "webrtc,mse,hls,mjpeg";
+    el.media = "video,audio";
     el.background = false;
     el.visibilityCheck = false;
     $("#camView").prepend(el);
@@ -1077,6 +1077,7 @@ async function startLive() {
   live.starting = false;
 }
 function stopLive() {
+  stopTalk();
   if (!live.el) return;
   try { live.el.ondisconnect && live.el.ondisconnect(); } catch {}
   live.el.remove(); live.el = null;
@@ -1090,13 +1091,47 @@ function toggleListen() {
   $("#camListen").innerHTML = icon(live.muted ? "mute" : "speaker") + `<span>${live.muted ? "Listen" : "Listening"}</span>`;
   $("#camListen").classList.toggle("on", !live.muted);
 }
-function toggleTalk() {
-  live.talk = !live.talk;
-  if (live.talk && live.muted) toggleListen();
-  $("#camTalk").classList.toggle("on", live.talk);
-  $("#camTalk").innerHTML = icon("mic") + `<span>${live.talk ? "Talking… tap to stop" : "Talk"}</span>`;
-  stopLive(); startLive();
-  toast(live.talk ? "Your mic is on. The room can hear you." : "Mic off");
+/* Talk: a separate, mic-only WebRTC link to the camera's speaker, so the live view keeps playing */
+const talk = { el: null, timer: null };
+function setTalkBtn(state) {
+  const b = $("#camTalk"); if (!b) return;
+  b.classList.toggle("on", state === "on"); b.classList.toggle("wait", state === "connecting");
+  b.innerHTML = icon("mic") + `<span>${state === "on" ? "Talking… tap to stop" : state === "connecting" ? "Connecting mic…" : "Talk"}</span>`;
+}
+async function toggleTalk() {
+  if (talk.el) { stopTalk(); toast("Mic off"); return; }
+  if (!camOnline()) return;
+  if (live.muted) toggleListen();
+  setTalkBtn("connecting");
+  try {
+    if (!customElements.get("video-stream")) await import(base() + "/hub/camera/video-stream.js");
+    const el = document.createElement("video-stream");
+    el.mode = "webrtc";
+    el.media = "audio,microphone";
+    el.background = true;
+    el.visibilityCheck = false;
+    el.style.display = "none";
+    document.body.appendChild(el);
+    el.src = base() + "/hub/camera/ws?src=" + encodeURIComponent(st.cam.stream || "room");
+    talk.el = el;
+    const t0 = Date.now();
+    talk.timer = setInterval(() => {
+      const s = el.pc && el.pc.connectionState;
+      if (s === "connected") {
+        clearInterval(talk.timer); talk.timer = null; setTalkBtn("on"); toast("Your mic is on. The room can hear you.");
+        // hear the room through the talk link (echo-cancelled) instead of the live view while talking
+        const lv = camVideo(); if (lv) lv.muted = true;
+        const tv = el.video || el.querySelector("video"); if (tv) { tv.muted = false; tv.play().catch(() => {}); }
+      }
+      else if (s === "failed" || Date.now() - t0 > 15000) { stopTalk(); toast("Couldn't connect your mic to the camera. The live view is fine.", 4500); }
+    }, 300);
+  } catch (e) { stopTalk(); toast("Mic failed: " + e.message, 4500); }
+}
+function stopTalk() {
+  clearInterval(talk.timer); talk.timer = null;
+  if (talk.el) { try { talk.el.ondisconnect && talk.el.ondisconnect(); } catch {} talk.el.remove(); talk.el = null; }
+  const lv = camVideo(); if (lv) lv.muted = live.muted;
+  setTalkBtn("off");
 }
 function camFullscreen() {
   const v = camVideo(), box = $("#camView");
